@@ -1,0 +1,13 @@
+# Every change needs the maintainer's review. Build and release files are listed
+# explicitly because a malicious change there could end up inside the installers.
+*                               @kingrxben
+
+/.github/                       @kingrxben
+/scripts/                       @kingrxben
+/package.json                   @kingrxben
+/pnpm-lock.yaml                 @kingrxben
+/pnpm-workspace.yaml            @kingrxben
+/src-tauri/Cargo.toml           @kingrxben
+/src-tauri/Cargo.lock           @kingrxben
+/src-tauri/tauri*.conf.json     @kingrxben
+/src-tauri/capabilities/        @kingrxben

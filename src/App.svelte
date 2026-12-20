@@ -2,7 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke, convertFileSrc } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import { open } from '@tauri-apps/plugin-dialog';
+  import { ask, open } from '@tauri-apps/plugin-dialog';
   import type {
     ClipInfo,
     LoopletConfig,
@@ -176,11 +176,18 @@
 
   async function handleDeleteClip(clip: ClipInfo, ev: MouseEvent) {
     ev.stopPropagation();
+    const confirmed = await ask(`¿Mover "${clip.name}" a la papelera?`, {
+      title: 'Eliminar clip',
+      kind: 'warning',
+      okLabel: 'Mover a la papelera',
+      cancelLabel: 'Cancelar',
+    });
+    if (!confirmed) return;
     try {
       await invoke('delete_clip', { path: clip.path });
       if (selectedClip?.path === clip.path) selectedClip = null;
       await refreshClips(false);
-      showToast('Clip eliminado');
+      showToast('Clip movido a la papelera');
     } catch (e) {
       showToast(String(e), 'error');
     }

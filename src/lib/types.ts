@@ -19,7 +19,7 @@ export interface CaptureScreen {
 export interface SystemCapabilities {
   ffmpegFound: boolean;
   ffmpegPath: string | null;
-  ffprobePath: string | null;
+  ffmpegBundled: boolean;
   hardwareEncoder: string;
   hardwareEncoderLabel: string;
   os: string;

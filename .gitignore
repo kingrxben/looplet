@@ -14,3 +14,6 @@ Thumbs.db
 *.log
 .vscode/
 .idea/
+
+# Bundled FFmpeg (downloaded by scripts/release.mjs)
+src-tauri/binaries/

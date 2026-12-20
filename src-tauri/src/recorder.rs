@@ -1,13 +1,39 @@
 use crate::config::LoopletConfig;
 use crate::ffmpeg::find_binary;
+use crate::process::{command, tie_to_app_lifetime};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::SystemTime;
 
 const SEGMENT_SECS: u32 = 2;
+const BUFFER_DIR_PREFIX: &str = "looplet-buffer";
+
+/// Remove ring buffers left behind by a previous Looplet that crashed or was killed.
+/// Each run uses its own folder, so an orphaned FFmpeg that somehow survived loses its
+/// output folder and stops on its next segment.
+pub fn cleanup_stale_buffers() {
+    let own = buffer_dir_for(std::process::id());
+    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_buffer = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(BUFFER_DIR_PREFIX));
+        if is_buffer && path.is_dir() && path != own {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn buffer_dir_for(pid: u32) -> PathBuf {
+    std::env::temp_dir().join(format!("{BUFFER_DIR_PREFIX}-{pid}"))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,7 +56,7 @@ pub struct ReplayRecorder {
 
 impl ReplayRecorder {
     pub fn new() -> Self {
-        let buffer_dir = std::env::temp_dir().join("looplet-buffer");
+        let buffer_dir = buffer_dir_for(std::process::id());
         Self {
             child: None,
             buffer_dir,
@@ -94,7 +120,7 @@ impl ReplayRecorder {
         let segment_wrap = (cfg.buffer_seconds / SEGMENT_SECS).max(5) + 3;
         let segment_pattern = self.buffer_dir.join("seg_%03d.ts");
 
-        let mut cmd = Command::new(&ffmpeg);
+        let mut cmd = command(&ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "warning"]);
 
         // Platform-specific screen capture input
@@ -199,6 +225,7 @@ impl ReplayRecorder {
         let child = cmd
             .spawn()
             .map_err(|e| format!("No se pudo iniciar FFmpeg: {e}"))?;
+        tie_to_app_lifetime(&child);
 
         self.child = Some(child);
         self.encoder = encoder.to_string();
@@ -252,7 +279,7 @@ impl ReplayRecorder {
         fs::write(&list_path, &list_content)
             .map_err(|e| format!("No se pudo escribir la lista de segmentos: {e}"))?;
 
-        let out = Command::new(&ffmpeg)
+        let out = command(&ffmpeg)
             .args([
                 "-y",
                 "-hide_banner",
@@ -326,7 +353,7 @@ pub fn collect_completed_segments(buffer_dir: &Path, buffer_seconds: u32) -> Res
 fn play_confirmation_sound() {
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("afplay")
+        let _ = command("afplay")
             .arg("/System/Library/Sounds/Pop.aiff")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

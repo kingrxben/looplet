@@ -1762,7 +1762,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tokio",
  "trash",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -1,0 +1,13 @@
+Looplet incluye una copia sin modificar de FFmpeg (https://ffmpeg.org) como programa
+independiente, usado para grabar y exportar clips.
+
+FFmpeg es software libre. Las compilaciones incluidas están licenciadas bajo la
+GNU General Public License v3 (GPL-3.0-or-later) porque incorporan libx264.
+Texto de la licencia: https://www.gnu.org/licenses/gpl-3.0.html
+
+Código fuente y scripts de compilación de las versiones incluidas:
+  - Windows: https://github.com/BtbN/FFmpeg-Builds
+  - macOS:   https://ffmpeg.martin-riedl.de
+  - FFmpeg:  https://git.ffmpeg.org/ffmpeg.git
+
+Looplet en sí se distribuye bajo licencia MIT (ver LICENSE).

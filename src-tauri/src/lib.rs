@@ -1,16 +1,20 @@
 mod clips;
 mod config;
 mod ffmpeg;
+mod process;
 mod recorder;
 
-use clips::{build_clip_info, delete_clip as remove_clip_file, list_clips as scan_clips, ClipInfo};
+use clips::{
+    build_clip_info, delete_clip as remove_clip_file, list_clips as scan_clips, resolve_clip_path,
+    unique_output_path, ClipInfo,
+};
 use config::{load_config, save_config, LoopletConfig};
 use ffmpeg::{
-    export_for_discord, export_for_vertical, find_binary, find_ffprobe, probe_capabilities,
+    export_for_discord, export_for_vertical, find_binary, probe_capabilities,
     trim_clip_fast, SystemCapabilities, VerticalStyle,
 };
-use recorder::{RecorderStatus, ReplayRecorder};
-use std::path::PathBuf;
+use recorder::{cleanup_stale_buffers, RecorderStatus, ReplayRecorder};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -47,6 +51,7 @@ fn update_config(
     let old_hotkey = state.config.lock().unwrap().hotkey.clone();
     save_config(&new_config)?;
     *state.config.lock().unwrap() = new_config.clone();
+    allow_clips_dir_in_webview(&app, Path::new(&new_config.clips_dir));
 
     if old_hotkey != new_config.hotkey {
         let _ = register_clip_hotkey(&app, &new_config.hotkey);
@@ -67,7 +72,7 @@ fn start_buffer(app: AppHandle, state: State<AppState>) -> Result<RecorderStatus
     *state.capabilities.lock().unwrap() = caps.clone();
 
     if !caps.ffmpeg_found {
-        return Err("FFmpeg no está instalado. Instálalo con `brew install ffmpeg` (macOS) o agrega ffmpeg al PATH.".into());
+        return Err("No se encontró FFmpeg. Reinstala Looplet desde el instalador oficial (ya lo incluye) o instala FFmpeg en el sistema.".into());
     }
 
     let status = state
@@ -94,10 +99,9 @@ fn save_clip_now(app: AppHandle, state: State<AppState>) -> Result<ClipInfo, Str
 fn save_clip_internal(app: &AppHandle, state: &AppState) -> Result<ClipInfo, String> {
     let cfg = state.config.lock().unwrap().clone();
     let saved_path = state.recorder.lock().unwrap().save_clip(&cfg)?;
-    let ffprobe = find_binary("ffmpeg", cfg.custom_ffmpeg_path.as_deref())
-        .and_then(|ff| find_ffprobe(&ff));
+    let ffmpeg = find_binary("ffmpeg", cfg.custom_ffmpeg_path.as_deref());
 
-    let info = build_clip_info(&saved_path, ffprobe.as_deref())
+    let info = build_clip_info(&saved_path, ffmpeg.as_deref())
         .ok_or_else(|| "El clip se guardó pero no se pudo leer su metadata.".to_string())?;
 
     let _ = app.emit("clip-saved", &info);
@@ -111,8 +115,52 @@ fn list_clips(state: State<AppState>) -> Result<Vec<ClipInfo>, String> {
 }
 
 #[tauri::command]
-fn delete_clip(path: String) -> Result<(), String> {
-    remove_clip_file(&path)
+fn delete_clip(state: State<AppState>, path: String) -> Result<(), String> {
+    let clips_dir = state.config.lock().unwrap().clips_dir.clone();
+    remove_clip_file(Path::new(&clips_dir), &path)
+}
+
+/// Everything an edit/export job needs, with the input path validated against the clips folder.
+struct ClipJob {
+    ffmpeg: PathBuf,
+    encoder: String,
+    input: PathBuf,
+    output: PathBuf,
+}
+
+fn prepare_job(state: &AppState, input_path: &str, suffix: &str) -> Result<ClipJob, String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let clips_dir = PathBuf::from(&cfg.clips_dir);
+    let input = resolve_clip_path(&clips_dir, input_path)?;
+    let ffmpeg = find_binary("ffmpeg", cfg.custom_ffmpeg_path.as_deref())
+        .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
+
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let output = unique_output_path(&clips_dir, &format!("{stem}_{suffix}"));
+
+    let encoder = state.capabilities.lock().unwrap().hardware_encoder.clone();
+    let encoder = if encoder == "none" { "libx264".to_string() } else { encoder };
+
+    Ok(ClipJob {
+        ffmpeg,
+        encoder,
+        input,
+        output,
+    })
+}
+
+async fn run_job<F>(job: ClipJob, done_msg: &str, work: F) -> Result<ClipInfo, String>
+where
+    F: FnOnce(&ClipJob) -> Result<(), String> + Send + 'static,
+{
+    let job = tokio::task::spawn_blocking(move || work(&job).map(|_| job))
+        .await
+        .map_err(|e| format!("Task error: {e}"))??;
+
+    build_clip_info(&job.output, Some(&job.ffmpeg)).ok_or_else(|| done_msg.to_string())
 }
 
 #[tauri::command]
@@ -122,30 +170,11 @@ async fn trim_clip(
     start_secs: f64,
     end_secs: f64,
 ) -> Result<ClipInfo, String> {
-    let cfg = state.config.lock().unwrap().clone();
-    let ffmpeg = find_binary("ffmpeg", cfg.custom_ffmpeg_path.as_deref())
-        .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
-    let ffprobe = find_ffprobe(&ffmpeg);
-
-    let input = PathBuf::from(&input_path);
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
-    let output = PathBuf::from(&cfg.clips_dir).join(format!("{stem}_trim.mp4"));
-
-    let ffmpeg_c = ffmpeg.clone();
-    let input_c = input.clone();
-    let output_c = output.clone();
-
-    tokio::task::spawn_blocking(move || {
-        trim_clip_fast(&ffmpeg_c, &input_c, &output_c, start_secs, end_secs)
+    let job = prepare_job(&state, &input_path, "trim")?;
+    run_job(job, "Clip recortado pero no se pudo leer su metadata.", move |j| {
+        trim_clip_fast(&j.ffmpeg, &j.input, &j.output, start_secs, end_secs)
     })
     .await
-    .map_err(|e| format!("Task error: {e}"))??;
-
-    build_clip_info(&output, ffprobe.as_deref())
-        .ok_or_else(|| "Clip recortado pero no se pudo leer su metadata.".into())
 }
 
 #[tauri::command]
@@ -155,34 +184,11 @@ async fn export_discord(
     start_secs: f64,
     end_secs: f64,
 ) -> Result<ClipInfo, String> {
-    let cfg = state.config.lock().unwrap().clone();
-    let encoder = state.capabilities.lock().unwrap().hardware_encoder.clone();
-    let ffmpeg = find_binary("ffmpeg", cfg.custom_ffmpeg_path.as_deref())
-        .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
-    let ffprobe = find_ffprobe(&ffmpeg);
-
-    let input = PathBuf::from(&input_path);
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
-    let output = PathBuf::from(&cfg.clips_dir).join(format!("{stem}_discord.mp4"));
-
-    let enc = if encoder == "none" {
-        "libx264".to_string()
-    } else {
-        encoder
-    };
-    let output_c = output.clone();
-
-    tokio::task::spawn_blocking(move || {
-        export_for_discord(&ffmpeg, &enc, &input, &output_c, start_secs, end_secs)
+    let job = prepare_job(&state, &input_path, "discord")?;
+    run_job(job, "Exportación lista pero no se pudo leer su metadata.", move |j| {
+        export_for_discord(&j.ffmpeg, &j.encoder, &j.input, &j.output, start_secs, end_secs)
     })
     .await
-    .map_err(|e| format!("Task error: {e}"))??;
-
-    build_clip_info(&output, ffprobe.as_deref())
-        .ok_or_else(|| "Exportación lista pero no se pudo leer su metadata.".into())
 }
 
 #[tauri::command]
@@ -193,38 +199,15 @@ async fn export_vertical(
     end_secs: f64,
     style: VerticalStyle,
 ) -> Result<ClipInfo, String> {
-    let cfg = state.config.lock().unwrap().clone();
-    let encoder = state.capabilities.lock().unwrap().hardware_encoder.clone();
-    let ffmpeg = find_binary("ffmpeg", cfg.custom_ffmpeg_path.as_deref())
-        .ok_or_else(|| "FFmpeg no encontrado.".to_string())?;
-    let ffprobe = find_ffprobe(&ffmpeg);
-
-    let input = PathBuf::from(&input_path);
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
     let suffix = match style {
         VerticalStyle::Blur => "vertical_blur",
         VerticalStyle::Crop => "vertical_crop",
     };
-    let output = PathBuf::from(&cfg.clips_dir).join(format!("{stem}_{suffix}.mp4"));
-
-    let enc = if encoder == "none" {
-        "libx264".to_string()
-    } else {
-        encoder
-    };
-    let output_c = output.clone();
-
-    tokio::task::spawn_blocking(move || {
-        export_for_vertical(&ffmpeg, &enc, &input, &output_c, start_secs, end_secs, style)
+    let job = prepare_job(&state, &input_path, suffix)?;
+    run_job(job, "Exportación lista pero no se pudo leer su metadata.", move |j| {
+        export_for_vertical(&j.ffmpeg, &j.encoder, &j.input, &j.output, start_secs, end_secs, style)
     })
     .await
-    .map_err(|e| format!("Task error: {e}"))??;
-
-    build_clip_info(&output, ffprobe.as_deref())
-        .ok_or_else(|| "Exportación lista pero no se pudo leer su metadata.".into())
 }
 
 #[tauri::command]
@@ -254,6 +237,13 @@ fn open_clips_folder(state: State<AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// The webview may only load videos from the clips folder (the asset scope in
+/// tauri.conf.json is empty on purpose), so the UI can never read other files on disk.
+fn allow_clips_dir_in_webview(app: &AppHandle, dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = app.asset_protocol_scope().allow_directory(dir, true);
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -277,13 +267,14 @@ fn register_clip_hotkey(app: &AppHandle, shortcut: &str) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    cleanup_stale_buffers();
     let initial_cfg = load_config();
+    let initial_clips_dir = PathBuf::from(&initial_cfg.clips_dir);
     let initial_caps = probe_capabilities(initial_cfg.custom_ffmpeg_path.as_deref());
     let initial_hotkey = initial_cfg.hotkey.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState {
             config: Mutex::new(initial_cfg),
@@ -291,6 +282,7 @@ pub fn run() {
             capabilities: Mutex::new(initial_caps),
         })
         .setup(move |app| {
+            allow_clips_dir_in_webview(app.handle(), &initial_clips_dir);
             let open_item = MenuItem::with_id(app, "open", "Abrir Looplet", true, None::<&str>)?;
             let save_item = MenuItem::with_id(app, "save", "Guardar Clip ahora", true, None::<&str>)?;
             let toggle_item =
@@ -395,7 +387,6 @@ mod integration_tests {
         let Some(ffmpeg) = find_binary("ffmpeg", None) else {
             panic!("FFmpeg must be installed to run integration tests");
         };
-        let ffprobe = find_ffprobe(&ffmpeg).expect("ffprobe must exist alongside ffmpeg");
         let (encoder, _) = ffmpeg::detect_best_encoder(&ffmpeg);
 
         let dir = std::env::temp_dir().join(format!("looplet-e2e-{}", std::process::id()));
@@ -433,7 +424,7 @@ mod integration_tests {
         // 1. Fast stream-copy trim (1.0s -> 4.0s)
         let trimmed = dir.join("trimmed.mp4");
         trim_clip_fast(&ffmpeg, &source, &trimmed, 1.0, 4.0).unwrap();
-        let trim_meta = ffmpeg::probe_video(&ffprobe, &trimmed).unwrap();
+        let trim_meta = ffmpeg::probe_video(&ffmpeg, &trimmed).unwrap();
         assert!(
             trim_meta.duration_secs >= 2.0 && trim_meta.duration_secs <= 4.2,
             "Unexpected trimmed duration: {}",
@@ -458,7 +449,7 @@ mod integration_tests {
             VerticalStyle::Blur,
         )
         .unwrap();
-        let vert_meta = ffmpeg::probe_video(&ffprobe, &vertical).unwrap();
+        let vert_meta = ffmpeg::probe_video(&ffmpeg, &vertical).unwrap();
         assert_eq!(vert_meta.width, 1080);
         assert_eq!(vert_meta.height, 1920);
 

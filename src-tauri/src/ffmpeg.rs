@@ -1,13 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::process::command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
     pub ffmpeg_found: bool,
     pub ffmpeg_path: Option<String>,
-    pub ffprobe_path: Option<String>,
+    /// True when using the FFmpeg shipped inside the Looplet installer.
+    pub ffmpeg_bundled: bool,
     pub hardware_encoder: String,
     pub hardware_encoder_label: String,
     pub os: String,
@@ -38,17 +39,36 @@ pub enum VerticalStyle {
     Crop,
 }
 
-/// Locate ffmpeg binary checking custom path, PATH, and standard macOS/Windows locations.
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+/// FFmpeg shipped next to the Looplet executable (Tauri `externalBin` sidecar).
+pub fn bundled_binary(name: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let p = exe.parent()?.join(exe_name(name));
+    p.is_file().then_some(p)
+}
+
+/// Locate ffmpeg: custom path, then the bundled copy, then PATH and standard install locations.
 pub fn find_binary(name: &str, custom: Option<&str>) -> Option<PathBuf> {
-    if let Some(c) = custom {
+    if let Some(c) = custom.filter(|c| !c.trim().is_empty()) {
         let p = PathBuf::from(c);
-        if p.exists() {
+        if p.is_file() {
             return Some(p);
         }
     }
 
+    if let Some(p) = bundled_binary(name) {
+        return Some(p);
+    }
+
     // Check PATH directly
-    if Command::new(name)
+    if command(name)
         .arg("-version")
         .output()
         .map(|o| o.status.success())
@@ -59,47 +79,34 @@ pub fn find_binary(name: &str, custom: Option<&str>) -> Option<PathBuf> {
 
     // Platform-specific fallback locations (important for macOS bundled apps where PATH is minimal)
     #[cfg(target_os = "macos")]
-    let candidates = [
+    let candidates = vec![
         format!("/opt/homebrew/bin/{name}"),
         format!("/usr/local/bin/{name}"),
         format!("/usr/bin/{name}"),
     ];
 
     #[cfg(target_os = "windows")]
-    let candidates = [
-        format!("C:\\ffmpeg\\bin\\{name}.exe"),
-        format!("C:\\Program Files\\ffmpeg\\bin\\{name}.exe"),
-    ];
+    let candidates = {
+        let mut c = vec![
+            format!("C:\\ffmpeg\\bin\\{name}.exe"),
+            format!("C:\\Program Files\\ffmpeg\\bin\\{name}.exe"),
+        ];
+        // winget installs a shim here; apps started before the install don't see the new PATH yet.
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            c.push(format!("{local}\\Microsoft\\WinGet\\Links\\{name}.exe"));
+        }
+        c
+    };
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let candidates = [format!("/usr/bin/{name}"), format!("/usr/local/bin/{name}")];
+    let candidates = vec![format!("/usr/bin/{name}"), format!("/usr/local/bin/{name}")];
 
-    for cand in candidates {
-        let p = PathBuf::from(cand);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-
-    None
-}
-
-pub fn find_ffprobe(ffmpeg_path: &Path) -> Option<PathBuf> {
-    if let Some(parent) = ffmpeg_path.parent() {
-        #[cfg(target_os = "windows")]
-        let probe = parent.join("ffprobe.exe");
-        #[cfg(not(target_os = "windows"))]
-        let probe = parent.join("ffprobe");
-        if probe.exists() {
-            return Some(probe);
-        }
-    }
-    find_binary("ffprobe", None)
+    candidates.into_iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 /// Detect the best available H.264 hardware encoder for the current platform.
 pub fn detect_best_encoder(ffmpeg: &Path) -> (String, String) {
-    let output = Command::new(ffmpeg)
+    let output = command(ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output();
 
@@ -142,7 +149,7 @@ pub fn detect_best_encoder(ffmpeg: &Path) -> (String, String) {
 
 /// Smoke-test a hardware encoder with a 1-frame null encode to verify GPU driver support.
 fn test_encoder(ffmpeg: &Path, encoder: &str) -> bool {
-    Command::new(ffmpeg)
+    command(ffmpeg)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -168,7 +175,7 @@ fn test_encoder(ffmpeg: &Path, encoder: &str) -> bool {
 pub fn list_screens(ffmpeg: &Path) -> Vec<CaptureScreen> {
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new(ffmpeg)
+        let output = command(ffmpeg)
             .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
             .output();
 
@@ -226,7 +233,7 @@ pub fn probe_capabilities(custom_ffmpeg: Option<&str>) -> SystemCapabilities {
         return SystemCapabilities {
             ffmpeg_found: false,
             ffmpeg_path: None,
-            ffprobe_path: None,
+            ffmpeg_bundled: false,
             hardware_encoder: "none".into(),
             hardware_encoder_label: "FFmpeg no detectado".into(),
             os,
@@ -234,14 +241,14 @@ pub fn probe_capabilities(custom_ffmpeg: Option<&str>) -> SystemCapabilities {
         };
     };
 
-    let ffprobe = find_ffprobe(&ffmpeg);
+    let ffmpeg_bundled = bundled_binary("ffmpeg").as_deref() == Some(ffmpeg.as_path());
     let (enc, label) = detect_best_encoder(&ffmpeg);
     let screens = list_screens(&ffmpeg);
 
     SystemCapabilities {
         ffmpeg_found: true,
         ffmpeg_path: Some(ffmpeg.to_string_lossy().to_string()),
-        ffprobe_path: ffprobe.map(|p| p.to_string_lossy().to_string()),
+        ffmpeg_bundled,
         hardware_encoder: enc,
         hardware_encoder_label: label,
         os,
@@ -249,44 +256,56 @@ pub fn probe_capabilities(custom_ffmpeg: Option<&str>) -> SystemCapabilities {
     }
 }
 
-/// Probe duration and dimensions of a video file using ffprobe.
-pub fn probe_video(ffprobe: &Path, input: &Path) -> Result<VideoMeta, String> {
-    let output = Command::new(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=width,height:format=duration",
-            "-of",
-            "json",
-        ])
+/// Probe duration and dimensions of a video file with `ffmpeg -i` (no ffprobe needed,
+/// which keeps the bundled installer half the size).
+pub fn probe_video(ffmpeg: &Path, input: &Path) -> Result<VideoMeta, String> {
+    let output = command(ffmpeg)
+        .args(["-hide_banner", "-i"])
         .arg(input)
         .output()
-        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
+        .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
 
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).to_string());
-    }
+    // `ffmpeg -i` without an output always exits with an error; the info is on stderr.
+    let text = String::from_utf8_lossy(&output.stderr);
+    parse_probe_output(&text).ok_or_else(|| format!("No se pudo leer el video: {}", text.trim()))
+}
 
-    let val: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|e| format!("Invalid ffprobe JSON: {e}"))?;
-
-    let duration_secs = val["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
+fn parse_probe_output(text: &str) -> Option<VideoMeta> {
+    let duration_secs = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Duration: "))
+        .and_then(|rest| rest.split(',').next())
+        .and_then(parse_hms)
         .unwrap_or(0.0);
 
-    let stream = &val["streams"][0];
-    let width = stream["width"].as_u64().unwrap_or(0) as u32;
-    let height = stream["height"].as_u64().unwrap_or(0) as u32;
+    let video_line = text.lines().find(|l| l.contains("Stream #") && l.contains("Video:"))?;
+    let (width, height) = video_line
+        .split(|c: char| c == ' ' || c == ',')
+        .find_map(parse_dimensions)?;
 
-    Ok(VideoMeta {
+    Some(VideoMeta {
         duration_secs,
         width,
         height,
     })
+}
+
+fn parse_hms(s: &str) -> Option<f64> {
+    let mut parts = s.trim().split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+/// Matches tokens like `1280x720` (but not codec tags such as `0x31637661`).
+fn parse_dimensions(token: &str) -> Option<(u32, u32)> {
+    let (w, h) = token.split_once('x')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(w) || !digits(h) || w.starts_with('0') || h.starts_with('0') {
+        return None;
+    }
+    Some((w.parse().ok()?, h.parse().ok()?))
 }
 
 /// Compute target video bitrate (kbps) to fit comfortably under `target_mb` (e.g., 9.3 MB for Discord's 10 MB limit).
@@ -314,7 +333,7 @@ pub fn trim_clip_fast(
         return Err("El rango de recorte debe ser mayor a 0.2 segundos.".into());
     }
     let duration = end_secs - start_secs;
-    let out = Command::new(ffmpeg)
+    let out = command(ffmpeg)
         .args([
             "-y",
             "-hide_banner",
@@ -368,7 +387,7 @@ pub fn export_for_discord(
         "scale='min(1920,iw)':-2"
     };
 
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = command(ffmpeg);
     cmd.args([
         "-y",
         "-hide_banner",
@@ -447,7 +466,7 @@ pub fn export_for_vertical(
         }
     };
 
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = command(ffmpeg);
     cmd.args([
         "-y",
         "-hide_banner",
@@ -517,5 +536,14 @@ mod tests {
         // 600s clip -> floored at 250 kbps
         let br_600 = calculate_target_video_bitrate_kbps(600.0, 9.2, 96);
         assert_eq!(br_600, 250);
+    }
+
+    #[test]
+    fn parses_ffmpeg_probe_output() {
+        let sample = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n  Duration: 00:01:02.50, start: 0.000000, bitrate: 2100 kb/s\n  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 1280x720 [SAR 1:1 DAR 16:9], 2000 kb/s, 30 fps\n  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono\n";
+        let meta = parse_probe_output(sample).unwrap();
+        assert!((meta.duration_secs - 62.5).abs() < 0.001);
+        assert_eq!((meta.width, meta.height), (1280, 720));
+        assert!(parse_probe_output("no streams here").is_none());
     }
 }

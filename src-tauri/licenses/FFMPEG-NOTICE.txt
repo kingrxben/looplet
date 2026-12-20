@@ -6,8 +6,8 @@ GNU General Public License v3 (GPL-3.0-or-later) porque incorporan libx264.
 Texto de la licencia: https://www.gnu.org/licenses/gpl-3.0.html
 
 Código fuente y scripts de compilación de las versiones incluidas:
-  - Windows: https://github.com/BtbN/FFmpeg-Builds
-  - macOS:   https://ffmpeg.martin-riedl.de
+  - Windows: https://www.gyan.dev/ffmpeg/builds/ (FFmpeg 9.1 essentials)
+  - macOS:   https://ffmpeg.martin-riedl.de (FFmpeg 9.1)
   - FFmpeg:  https://git.ffmpeg.org/ffmpeg.git
 
 Looplet en sí se distribuye bajo licencia MIT (ver LICENSE).

@@ -34,6 +34,23 @@ Looplet **no recoge ni envía ningún dato**:
 - El buffer de grabación vive en la carpeta temporal y se borra al detenerlo. Si Looplet se cierra de golpe, FFmpeg se detiene con él y los restos se limpian al volver a abrir la app.
 - El audio (micrófono) está desactivado por defecto.
 
+## Aviso legal
+
+Looplet se ofrece **"tal cual", sin garantías de ningún tipo**, tal como indica la [licencia MIT](LICENSE). Al usarlo aceptas que:
+
+- **Eres responsable de lo que grabas y compartes.** Respeta la privacidad de otras personas (por ejemplo, voces en chats de voz), los derechos de autor y los términos de uso de cada juego o plataforma, así como las leyes de tu país.
+- Los autores **no se hacen responsables** de clips perdidos o dañados, fallos de grabación, problemas de rendimiento, sanciones o baneos de juegos o sistemas antitrampas, ni de ningún otro daño derivado del uso de la app.
+- Looplet **no está afiliado** a Medal, Outplayed, Discord, TikTok, YouTube ni a ningún otro producto o marca mencionado; esos nombres pertenecen a sus respectivos dueños y se citan solo como referencia.
+- Los instaladores incluyen **FFmpeg**, que se distribuye bajo su propia licencia (GPL); ver `src-tauri/licenses/FFMPEG-NOTICE.txt`.
+
+## Seguridad y contribuciones
+
+¿Encontraste una vulnerabilidad? No abras un issue público: sigue las instrucciones de [SECURITY.md](SECURITY.md).
+
+Las contribuciones llegan solo mediante *pull requests* revisados por el mantenedor. Los cambios en el workflow, los scripts de compilación y las dependencias requieren siempre su revisión (ver `.github/CODEOWNERS`).
+
+Los instaladores se generan solo en GitHub Actions con acciones fijadas por hash, dependencias exactas de los lockfiles y un FFmpeg de versión fija verificado por SHA-256. Las reglas de protección de `main` y de las etiquetas `v*` están en `.github/rulesets/` y se importan desde *Settings → Rules → Rulesets → New ruleset → Import a ruleset*.
+
 ## Desarrollo
 
 Para desarrollar basta con FFmpeg en el sistema (`brew install ffmpeg` o `winget install Gyan.FFmpeg`):

@@ -25,12 +25,15 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
+            asset: Looplet-Windows[setup][ext]
           - platform: macos-latest
             target: aarch64-apple-darwin
             bundles: dmg
+            asset: Looplet-macOS-AppleSilicon[ext]
           - platform: macos-latest
             target: x86_64-apple-darwin
             bundles: dmg
+            asset: Looplet-macOS-Intel[ext]
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -70,10 +73,13 @@ jobs:
           releaseName: Looplet ${{ github.ref_name }}
           releaseBody: |
             Descarga el instalador de tu sistema. FFmpeg ya viene incluido: no hay que instalar nada más.
-            - **Windows:** `Looplet_*_x64-setup.exe` (no requiere permisos de administrador)
-            - **macOS Apple Silicon:** `Looplet_*_aarch64.dmg`
-            - **macOS Intel:** `Looplet_*_x64.dmg`
+            - **Windows:** `Looplet-Windows-setup.exe` (no requiere permisos de administrador)
+            - **macOS Apple Silicon (M1/M2/M3/M4):** `Looplet-macOS-AppleSilicon.dmg`
+            - **macOS Intel:** `Looplet-macOS-Intel.dmg`
           releaseDraft: true
+          # Fixed file names (no version) so the README download buttons always point
+          # to the newest release: /releases/latest/download/<name>
+          assetNamePattern: ${{ matrix.asset }}
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.release.conf.json
 
       - name: Upload installers
